@@ -26,6 +26,7 @@ yarn-error.log*
 # internal task documents
 poc.md
 todo.md
+qna.md
 
 # typescript
 *.tsbuildinfo
