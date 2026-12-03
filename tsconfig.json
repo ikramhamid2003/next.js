@@ -1,3 +1,14 @@
+/*
+ * TypeScript configuration.
+ *
+ * Standard Next.js project settings: strict mode on, ES2022 target, "bundler"
+ * module resolution and no emit — Next.js compiles the app itself, while
+ * `npm run typecheck` runs `tsc --noEmit` for type checking only.
+ *
+ * The "paths" mapping is the important one: it defines the "@/*" alias that
+ * points at the project root, so imports like "@/lib/dns-checks" resolve from
+ * anywhere in the project.
+ */
 {
   "compilerOptions": {
     "target": "ES2022",

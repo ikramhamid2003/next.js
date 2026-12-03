@@ -1,3 +1,14 @@
+/*
+ * Global stylesheet — imported once by app/layout.tsx.
+ *
+ * Pulls in Tailwind CSS v4, which generates the utility classes used throughout
+ * the app (the @tailwindcss/postcss plugin in postcss.config.mjs does the
+ * compiling). On top of that it sets the handful of page-wide defaults:
+ * the light colour scheme, the page background and text colours, the system
+ * font stack for body copy, and the monospace stack used for code, <pre>
+ * blocks and .font-mono elements.
+ */
+
 @import "tailwindcss";
 
 :root {

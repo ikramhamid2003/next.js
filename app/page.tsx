@@ -1,3 +1,24 @@
+/**
+ * Home page — the single-page UI of the Email Deliverability & Reputation Checker.
+ *
+ * A React client component ("use client") that takes a domain name or a public
+ * IPv4 address from the user, POSTs it to /api/check, and renders the returned
+ * DeliverabilityReport:
+ *
+ *   - a severity banner (clean / warning / critical) built from the report verdict;
+ *   - Spamhaus DBL and SURBL blocklist cards;
+ *   - the SPF and DMARC records, with the raw TXT values shown underneath;
+ *   - the MX record table plus the IPv4 addresses each mail server resolves to;
+ *   - Sender Score reputation and blocklist status for every resolved mail-server IP;
+ *   - Reverse DNS (FCrDNS) details when the target was an IP address.
+ *
+ * The small presentational helpers used by those sections live in this file too:
+ * StatusBadge (colour-coded check state), CheckDetailsBlock (summary, reason and
+ * DNS return codes) and SenderScoreIpCard (score + blocklist for a single IP).
+ *
+ * All DNS work happens on the server; this file only talks to the JSON API.
+ */
+
 "use client";
 
 import { FormEvent, useState } from "react";
@@ -8,6 +29,12 @@ import type {
   SenderScoreIpResult,
 } from "@/types/report";
 
+/**
+ * Quick-fill targets shown as clickable chips under the search field.
+ *
+ * Each entry stores the label shown on the chip and the kind of target it is,
+ * so the UI can label them "Domain" or "IPv4".
+ */
 const EXAMPLE_CHIPS = [
   { label: "google.com", kind: "Domain" },
   { label: "github.com", kind: "Domain" },
@@ -15,6 +42,12 @@ const EXAMPLE_CHIPS = [
   { label: "1.1.1.1", kind: "IPv4" },
 ];
 
+/**
+ * The small coloured pill that shows the state of one check.
+ *
+ * @param props.status       The status of the check ("clean", "listed" or "could_not_check").
+ * @param props.listedLabel  The wording used when a problem was found ("Listed" or "Issue").
+ */
 function StatusBadge({
   status,
   listedLabel = "Listed",
@@ -46,6 +79,12 @@ function StatusBadge({
   );
 }
 
+/**
+ * Renders the detail text of one check: the summary, the reason when the check
+ * could not be completed, any extra details, and the raw DNS return codes.
+ *
+ * @param props.result The check result to render.
+ */
 function CheckDetailsBlock({ result }: { result: CheckResult }) {
   return (
     <div className="space-y-2 text-sm text-slate-700">
@@ -75,6 +114,12 @@ function CheckDetailsBlock({ result }: { result: CheckResult }) {
   );
 }
 
+/**
+ * Renders the Sender Score card for a single IP: its reputation score and its
+ * blocklist status, side by side.
+ *
+ * @param props.entry The reputation and blocklist results for one IP.
+ */
 function SenderScoreIpCard({ entry }: { entry: SenderScoreIpResult }) {
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-3.5">
@@ -122,23 +167,44 @@ function SenderScoreIpCard({ entry }: { entry: SenderScoreIpResult }) {
   );
 }
 
+/**
+ * The home page component.
+ *
+ * Owns the whole client-side state of the checker: the text in the search
+ * field, whether a request is in flight, the last error, and the last report.
+ * It calls the /api/check endpoint and renders whatever comes back.
+ */
 export default function HomePage() {
+  /** The raw text the user has typed into the search field. */
   const [input, setInput] = useState("");
+  /** True while a check is in flight, so the form and chips can be disabled. */
   const [loading, setLoading] = useState(false);
+  /** The message to show when the last request failed, or null when there is none. */
   const [error, setError] = useState<string | null>(null);
+  /** The report from the last successful check, or null when nothing has been checked yet. */
   const [report, setReport] = useState<DeliverabilityReport | null>(null);
 
+  /**
+   * Runs a deliverability check and stores the outcome in the page state.
+   *
+   * On a non-OK response the error message is shown and the previous report is
+   * cleared; on success the report is stored and any earlier error is removed.
+   *
+   * @param targetInput The domain name or IPv4 address to check.
+   */
   async function runCheck(targetInput: string) {
     setLoading(true);
     setError(null);
 
     try {
+      /** The HTTP response from the check endpoint. */
       const response = await fetch("/api/check", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ input: targetInput }),
       });
 
+      /** The parsed response body: either a report or an { error } object. */
       const data = await response.json();
       if (!response.ok) {
         setReport(null);
@@ -159,16 +225,28 @@ export default function HomePage() {
     }
   }
 
+  /**
+   * Handles submitting the search form.
+   *
+   * @param e The submit event; its default action is prevented so the page does not reload.
+   */
   function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     void runCheck(input);
   }
 
+  /**
+   * Handles clicking one of the example chips: fills the field and runs the
+   * check straight away.
+   *
+   * @param value The target to check, taken from the chip.
+   */
   function handleChipClick(value: string) {
     setInput(value);
     void runCheck(value);
   }
 
+  /** The colour scheme of the verdict banner, chosen from the report severity. */
   const verdictBannerStyles =
     report?.verdict.severity === "critical"
       ? "border-rose-300 bg-rose-50 text-rose-950"

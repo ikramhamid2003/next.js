@@ -1,31 +1,91 @@
+/**
+ * Input validation and normalisation for the check endpoint.
+ *
+ * Turns whatever the user typed into either a validated domain name or a
+ * validated public IPv4 address — or into a human-readable error message.
+ *
+ * Exported helpers:
+ *   - validateInput(): the main entry point. It trims and lowercases the
+ *     input, strips an http(s):// prefix, trailing slashes and a trailing DNS
+ *     root dot, rejects paths / queries / fragments / credentials, then
+ *     classifies the value as "domain" or "ipv4";
+ *   - isValidDomainSyntax() / isValidIpv4Syntax() / isValidIpv6Syntax(): the
+ *     per-format syntax checks;
+ *   - findReservedIpv4Range(): rejects private, loopback, CGNAT, link-local,
+ *     multicast, documentation and other reserved IPv4 ranges, because only
+ *     publicly routable addresses can be checked.
+ *
+ * IPv6 is recognised only so that it can be rejected with a clear
+ * "not supported" message instead of a confusing syntax error.
+ */
+
 import type { InputType } from "@/types/report";
 
+/**
+ * The outcome of validating a user-supplied target.
+ *
+ * On success it carries the normalised value and the kind of target it is;
+ * on failure it carries a message that can be shown to the user as-is.
+ */
 export type ValidationResult =
   | { ok: true; value: string; type: InputType }
   | { ok: false; error: string };
 
+/**
+ * One reserved IPv4 range, pre-computed for a fast bitmask test.
+ */
 interface ReservedIpv4Range {
+  /** The range in CIDR notation, e.g. "10.0.0.0/8". */
   cidr: string;
+  /** The network address of the range as an unsigned 32-bit integer. */
   network: number;
+  /** The subnet mask as an unsigned 32-bit integer. */
   mask: number;
+  /** Human-readable name of the range, e.g. "private (RFC 1918)". */
   label: string;
 }
 
+/**
+ * Converts a dotted-quad IPv4 address into an unsigned 32-bit integer.
+ *
+ * The shift arithmetic is done in signed 32-bit space and then coerced back to
+ * unsigned with >>> 0, so addresses above 127.255.255.255 stay correct.
+ *
+ * @param ip A dotted-quad IPv4 address.
+ * @returns The address as an unsigned 32-bit integer.
+ */
 function ipv4ToUint32(ip: string): number {
+  /** The four octets of the address as numbers. */
   const octets = ip.split(".").map(Number);
   return (
     ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0
   );
 }
 
+/**
+ * Builds a reserved-range descriptor from a CIDR block.
+ *
+ * @param cidr  The block in CIDR notation, e.g. "192.168.0.0/16".
+ * @param label Human-readable name for the block.
+ * @returns The pre-computed range descriptor.
+ */
 function makeRange(cidr: string, label: string): ReservedIpv4Range {
+  /** The network address part and the prefix-length part of the CIDR block. */
   const [ipPart, prefixStr] = cidr.split("/");
+  /** The prefix length, i.e. how many leading bits are fixed. */
   const prefix = Number(prefixStr);
+  /** The subnet mask as an unsigned 32-bit integer. */
   const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  /** The network address of the block as an unsigned 32-bit integer. */
   const network = (ipv4ToUint32(ipPart) & mask) >>> 0;
   return { cidr, network, mask, label };
 }
 
+/**
+ * The IPv4 ranges that are not publicly routable and therefore cannot be
+ * deliverability-checked: private, loopback, CGNAT, link-local, multicast,
+ * documentation, benchmarking and broadcast space.
+ */
 const RESERVED_IPV4_RANGES: ReservedIpv4Range[] = [
   makeRange("0.0.0.0/8", "unspecified / current network"),
   makeRange("10.0.0.0/8", "private (RFC 1918)"),
@@ -43,37 +103,74 @@ const RESERVED_IPV4_RANGES: ReservedIpv4Range[] = [
   makeRange("240.0.0.0/4", "reserved / broadcast"),
 ];
 
+/**
+ * Checks that a string is a syntactically valid IPv4 address.
+ *
+ * Requires exactly four dot-separated octets of 0-255, and rejects octets with
+ * leading zeros (which are ambiguous - some resolvers read them as octal).
+ *
+ * @param candidate The string to check.
+ * @returns true when the string is a valid IPv4 address.
+ */
 export function isValidIpv4Syntax(candidate: string): boolean {
+  /** The four dot-separated octets of the candidate address. */
   const parts = candidate.split(".");
   if (parts.length !== 4) return false;
   return parts.every((part) => {
     if (!/^\d{1,3}$/.test(part)) return false;
     if (part.length > 1 && part.startsWith("0")) return false;
+    /** The numeric value of this octet. */
     const num = Number(part);
     return num >= 0 && num <= 255;
   });
 }
 
+/**
+ * Checks that a string is a syntactically valid IPv6 address.
+ *
+ * Accepts the bracketed form ("[::1]"), a zone index ("fe80::1%eth0") and the
+ * "::" compression form, including a trailing IPv4-mapped part. This exists
+ * only so IPv6 input can be rejected with a clear message.
+ *
+ * @param raw The string to check.
+ * @returns true when the string is a valid IPv6 address.
+ */
 export function isValidIpv6Syntax(raw: string): boolean {
+  /** The address with any surrounding brackets removed. */
   const candidate =
     raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  /** Position of the zone index ("%eth0"), or -1 when there is none. */
   const zoneIndex = candidate.indexOf("%");
+  /** The address itself, without the zone index. */
   const addr = zoneIndex >= 0 ? candidate.slice(0, zoneIndex) : candidate;
 
   if (!addr.includes(":")) return false;
   if (/[^0-9a-f:.]/i.test(addr)) return false;
 
+  /** Every "::" occurrence in the address; more than one is invalid. */
   const doubleColonMatches = addr.match(/::/g);
   if (doubleColonMatches && doubleColonMatches.length > 1) return false;
 
+  /** The two halves of the address when "::" compression is used. */
   const halves = addr.split("::");
+  /** Whether the address uses the "::" shorthand. */
   const hasCompression = halves.length === 2;
 
+  /**
+   * Counts the 16-bit groups in one half of an address.
+   *
+   * @param segment          The half to count (text before or after "::").
+   * @param allowTrailingIpv4 Whether a trailing dotted-quad part is permitted.
+   * @returns The number of groups, or -1 when the segment is malformed.
+   */
   const parseGroups = (segment: string, allowTrailingIpv4: boolean): number => {
     if (segment === "") return 0;
+    /** The colon-separated groups of this segment. */
     const parts = segment.split(":");
+    /** Running total of 16-bit groups counted so far. */
     let count = 0;
     for (let i = 0; i < parts.length; i++) {
+      /** The group currently being examined. */
       const part = parts[i];
       if (allowTrailingIpv4 && i === parts.length - 1 && part.includes(".")) {
         if (!isValidIpv4Syntax(part)) return -1;
@@ -88,17 +185,27 @@ export function isValidIpv6Syntax(raw: string): boolean {
   };
 
   if (hasCompression) {
+    /** Number of groups in the half before the "::". */
     const leftCount = parseGroups(halves[0], false);
+    /** Number of groups in the half after the "::". */
     const rightCount = parseGroups(halves[1], true);
     if (leftCount < 0 || rightCount < 0) return false;
     return leftCount + rightCount < 8;
   }
 
+  /** Number of groups in an address written without compression. */
   const totalCount = parseGroups(addr, true);
   return totalCount === 8;
 }
 
+/**
+ * Finds the reserved range an IPv4 address belongs to.
+ *
+ * @param ip A dotted-quad IPv4 address.
+ * @returns The matching range descriptor, or null when the address is public.
+ */
 export function findReservedIpv4Range(ip: string): ReservedIpv4Range | null {
+  /** The address as an unsigned 32-bit integer, for the range test. */
   const ipNum = ipv4ToUint32(ip);
   for (const range of RESERVED_IPV4_RANGES) {
     if (((ipNum & range.mask) >>> 0) === range.network) {
@@ -108,23 +215,49 @@ export function findReservedIpv4Range(ip: string): ReservedIpv4Range | null {
   return null;
 }
 
+/** A single DNS label: 1-63 characters, alphanumeric with inner hyphens only. */
 const DOMAIN_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+/** A normal top-level domain: 2-63 lowercase letters. */
 const ALPHA_TLD_REGEX = /^[a-z]{2,63}$/;
+/** An internationalised top-level domain in punycode form ("xn--..."). */
 const PUNYCODE_TLD_REGEX = /^xn--[a-z0-9-]{2,59}$/;
 
+/**
+ * Checks that a string is a syntactically valid fully qualified domain name.
+ *
+ * Requires at least two labels, each matching the label rules, and a top-level
+ * domain that is either alphabetic or punycode.
+ *
+ * @param candidate The string to check.
+ * @returns true when the string is a valid domain name.
+ */
 export function isValidDomainSyntax(candidate: string): boolean {
   if (candidate.length < 1 || candidate.length > 253) return false;
+  /** The dot-separated labels of the domain. */
   const labels = candidate.split(".");
   if (labels.length < 2) return false;
 
+  /** Every label has to match the label rules. */
   for (const label of labels) {
     if (!DOMAIN_LABEL_REGEX.test(label)) return false;
   }
 
+  /** The last label, i.e. the top-level domain. */
   const tld = labels[labels.length - 1];
   return ALPHA_TLD_REGEX.test(tld) || PUNYCODE_TLD_REGEX.test(tld);
 }
 
+/**
+ * Validates and normalises the target the user typed in.
+ *
+ * Normalisation: trims and lowercases, strips an http(s):// prefix, strips
+ * trailing slashes and a single trailing DNS root dot. Rejection: paths,
+ * queries, fragments, credentials, whitespace, IPv6 addresses, malformed
+ * domains, malformed IPv4 and every reserved IPv4 range.
+ *
+ * @param rawInput The raw value taken from the request body.
+ * @returns The normalised target and its kind, or a user-facing error message.
+ */
 export function validateInput(rawInput: unknown): ValidationResult {
   if (typeof rawInput !== "string") {
     return {
@@ -133,6 +266,7 @@ export function validateInput(rawInput: unknown): ValidationResult {
     };
   }
 
+  /** The input after trimming, lower-casing and stripping noise. */
   let normalized = rawInput.trim().toLowerCase();
   if (!normalized) {
     return {
@@ -206,6 +340,7 @@ export function validateInput(rawInput: unknown): ValidationResult {
       };
     }
 
+    /** The reserved range this address belongs to, when it is not public. */
     const reserved = findReservedIpv4Range(normalized);
     if (reserved) {
       return {
