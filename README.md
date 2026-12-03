@@ -18,14 +18,14 @@ Stop the server with `Ctrl+C`.
 
 Spamhaus needs a free Data Query Service (DQS) key. Without one the app still runs and every other check works — Spamhaus DBL is simply reported as *Could Not Check*.
 
-Create a `.env.local` file in the project root and paste your key into it:
+Create a `.env` file in the project root and paste your key into it:
 
 ```bash
-printf 'SPAMHAUS_DQS_KEY=your_key_here\n' > .env.local
+printf 'SPAMHAUS_DQS_KEY=your_key_here\n' > .env
 ```
 
 ```powershell
-"SPAMHAUS_DQS_KEY=your_key_here" | Set-Content .env.local
+"SPAMHAUS_DQS_KEY=your_key_here" | Set-Content .env
 ```
 
 Get a key from [Spamhaus DQS](https://www.spamhaus.org/dbl/) — free for non-commercial, low-volume use. All env files are git-ignored.
@@ -78,7 +78,7 @@ Both report types show every check separately as **listed**, **clean**, or **cou
 | `DNS_SERVERS` | No | Comma-separated resolvers used for every lookup. Overrides the built-in fallback (`8.8.8.8`, then `1.1.1.1` — 1.1.1.1 answers `SERVFAIL` for `multi.surbl.org`, which turns a ~280 ms SURBL lookup into a ~4 s one). |
 | `DNSBL_CACHE_TTL_SECONDS` | No | DNSBL answer cache TTL in seconds (default `300`, `0` disables caching). |
 
-All env files are git-ignored. Next.js loads `.env`, `.env.local` and `.env.development.local` — any of them works.
+All env files are git-ignored. Next.js loads `.env`.
 
 ## Rate Limits & Refused DNSBL Queries
 
