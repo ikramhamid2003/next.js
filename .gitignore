@@ -23,6 +23,10 @@ yarn-error.log*
 .env*
 !.env.example
 
+# internal task documents
+poc.md
+todo.md
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts

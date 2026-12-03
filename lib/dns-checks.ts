@@ -1,4 +1,5 @@
 import { Resolver } from "node:dns/promises";
+import { resolve4Cached } from "@/lib/dns-cache";
 import type {
   CheckResult,
   DeliverabilityReport,
@@ -15,7 +16,7 @@ import type {
   VerdictResult,
 } from "@/types/report";
 
-const DNS_QUERY_TIMEOUT_MS = 4000;
+const DNS_QUERY_TIMEOUT_MS = 12000;
 
 export class DnsTimeoutError extends Error {
   readonly code = "ETIMEOUT";
@@ -77,6 +78,18 @@ export function isRefusedDnsblIp(ip: string): boolean {
   return ip === "127.255.255.254" || ip === "127.255.255.255" || ip.startsWith("127.255.255.");
 }
 
+export const BLOCKED_ACCESS_DNSBL_IP = "127.0.0.1";
+
+/**
+ * Some DNSBL providers (SURBL in particular) answer 127.0.0.1 to signal that the
+ * querying resolver/client IP itself is blocked, not that the target is listed.
+ * SURBL never sets the 2^0 bit of its multi listmask (its all-bits testpoint is
+ * 127.0.0.254), so 127.0.0.1 can never be a genuine SURBL listing code.
+ */
+export function isBlockedAccessDnsblIp(ip: string): boolean {
+  return ip === BLOCKED_ACCESS_DNSBL_IP;
+}
+
 export function reverseIpv4(ip: string): string {
   return ip.split(".").reverse().join(".");
 }
@@ -102,7 +115,7 @@ function describeSpamhausDblCodes(codes: string[]): string {
     .join(", ");
 }
 
-function describeSurblCodes(codes: string[]): string {
+export function describeSurblCodes(codes: string[]): string {
   const labels: string[] = [];
   for (const code of codes) {
     const parts = code.split(".");
@@ -112,10 +125,13 @@ function describeSurblCodes(codes: string[]): string {
       continue;
     }
     const flags: string[] = [];
+    // Bit positions documented at https://surbl.org/lists for multi.surbl.org.
     if (lastOctet & 2) flags.push("SpamCop (SC)");
+    if (lastOctet & 4) flags.push("Disposable mail (DM)");
     if (lastOctet & 8) flags.push("Phishing (PH)");
     if (lastOctet & 16) flags.push("Malware (MW)");
-    if (lastOctet & 64) flags.push("AbuseButler (AB)");
+    if (lastOctet & 32) flags.push("Click tracker (CT)");
+    if (lastOctet & 64) flags.push("Abuse (ABUSE)");
     if (lastOctet & 128) flags.push("Cracked (CR)");
     labels.push(flags.length > 0 ? `${code} (${flags.join(", ")})` : code);
   }
@@ -127,6 +143,16 @@ export function classifyDnsblResponse(
   addresses: string[],
   describeCodes?: (codes: string[]) => string
 ): CheckResult {
+  const blocked = addresses.filter(isBlockedAccessDnsblIp);
+  if (blocked.length > 0) {
+    return {
+      status: "could_not_check",
+      summary: `${providerName} query could not be completed`,
+      reason: `Access blocked by provider [${blocked.join(", ")}] — this resolver/client IP is blocked from querying the list (SURBL returns 127.0.0.1 in this case, e.g. when its free usage policy is exceeded)`,
+      returnCodes: blocked,
+    };
+  }
+
   const refused = addresses.filter(isRefusedDnsblIp);
   if (refused.length > 0) {
     return {
@@ -174,7 +200,7 @@ export async function checkSpamhausDbl(
   const queryHost = `${domain}.${dqsKey}.dbl.dq.spamhaus.net`;
   try {
     const addresses = await withTimeout(
-      resolver.resolve4(queryHost),
+      resolve4Cached(queryHost, resolver),
       DNS_QUERY_TIMEOUT_MS,
       "Spamhaus DBL"
     );
@@ -205,7 +231,7 @@ export async function checkSurbl(
   const queryHost = `${domain}.multi.surbl.org`;
   try {
     const addresses = await withTimeout(
-      resolver.resolve4(queryHost),
+      resolve4Cached(queryHost, resolver),
       DNS_QUERY_TIMEOUT_MS,
       "SURBL"
     );
@@ -282,12 +308,12 @@ export async function checkSenderScoreForIp(
 
   const [repOutcome, blOutcome] = await Promise.allSettled([
     withTimeout(
-      resolver.resolve4(reputationHost),
+      resolve4Cached(reputationHost, resolver),
       DNS_QUERY_TIMEOUT_MS,
       `Sender Score reputation (${ip})`
     ),
     withTimeout(
-      resolver.resolve4(blocklistHost),
+      resolve4Cached(blocklistHost, resolver),
       DNS_QUERY_TIMEOUT_MS,
       `Sender Score blocklist (${ip})`
     ),
@@ -1024,7 +1050,11 @@ export function createResolver(): Resolver {
     (addr) => !addr.startsWith("127.") && addr !== "::1"
   );
   if (!hasNonLoopback) {
-    resolver.setServers(["1.1.1.1", "8.8.8.8"]);
+    // 8.8.8.8 first on purpose: 1.1.1.1 answers SERVFAIL for the entire
+    // multi.surbl.org zone, so c-ares waits out its timeout before falling
+    // through and a ~280ms SURBL lookup becomes a ~4s one that gates the
+    // whole report.
+    resolver.setServers(["8.8.8.8", "1.1.1.1"]);
   }
 
   return resolver;

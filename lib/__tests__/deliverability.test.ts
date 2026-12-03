@@ -1,9 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { Resolver } from "node:dns/promises";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { clearDnsblCache, resolve4Cached } from "@/lib/dns-cache";
 import {
+  checkSurbl,
   classifyDnsblResponse,
   classifySenderScoreReputation,
+  describeSurblCodes,
   generateDomainVerdict,
   generateIpVerdict,
+  isBlockedAccessDnsblIp,
   parseDmarcRecords,
   parseSpfRecords,
   reverseIpv4,
@@ -177,6 +182,70 @@ describe("DNSBL & Sender Score classification", () => {
   });
 });
 
+describe("SURBL blocked-access handling", () => {
+  beforeEach(() => {
+    clearDnsblCache();
+  });
+
+  const fakeResolver = (result: string[] | Error) =>
+    ({
+      resolve4: async () => {
+        if (result instanceof Error) throw result;
+        return result;
+      },
+    }) as unknown as Resolver;
+
+  const nxdomain = () =>
+    Object.assign(new Error("query failed"), { code: "ENOTFOUND" });
+
+  it("treats 127.0.0.1 as blocked access instead of a listing", () => {
+    expect(isBlockedAccessDnsblIp("127.0.0.1")).toBe(true);
+    expect(isBlockedAccessDnsblIp("127.0.0.2")).toBe(false);
+    expect(isBlockedAccessDnsblIp("127.0.0.254")).toBe(false);
+
+    const blocked = classifyDnsblResponse("SURBL", ["127.0.0.1"]);
+    expect(blocked.status).toBe("could_not_check");
+    expect(blocked.reason).toContain("blocked");
+    expect(blocked.reason).toContain("127.0.0.1");
+    expect(blocked.returnCodes).toEqual(["127.0.0.1"]);
+    expect(blocked.summary).not.toContain("Listed");
+    expect(blocked.details).toBeUndefined();
+  });
+
+  it("keeps genuine SURBL listing codes listed", () => {
+    const listingCodes = [
+      "127.0.0.2",
+      "127.0.0.8",
+      "127.0.0.16",
+      "127.0.0.64",
+      "127.0.0.128",
+      "127.0.0.254",
+    ];
+
+    for (const code of listingCodes) {
+      const listed = classifyDnsblResponse("SURBL", [code]);
+      expect(listed.status, `Expected ${code} to be a listing`).toBe("listed");
+      expect(listed.returnCodes).toEqual([code]);
+    }
+  });
+
+  it("reports blocked access through checkSurbl", async () => {
+    const result = await checkSurbl(
+      "example.com",
+      fakeResolver(["127.0.0.1"])
+    );
+    expect(result.status).toBe("could_not_check");
+    expect(result.reason).toContain("blocked");
+    expect(result.returnCodes).toEqual(["127.0.0.1"]);
+  });
+
+  it("still reports NXDOMAIN as clean (not listed)", async () => {
+    const result = await checkSurbl("example.com", fakeResolver(nxdomain()));
+    expect(result.status).toBe("clean");
+    expect(result.summary).toContain("Not listed on SURBL");
+  });
+});
+
 describe("Verdict prioritization", () => {
   const baseDomainChecks = (): DomainChecksReport => ({
     mx: {
@@ -239,6 +308,20 @@ describe("Verdict prioritization", () => {
     expect(verdict.headline).toContain("Spamhaus DBL");
   });
 
+  it("does not raise a critical verdict when SURBL access is blocked", () => {
+    const checks = baseDomainChecks();
+    checks.surbl = {
+      status: "could_not_check",
+      summary: "SURBL query could not be completed",
+      reason: "Access blocked by provider [127.0.0.1]",
+    };
+
+    const verdict = generateDomainVerdict(checks);
+    expect(verdict.severity).toBe("clean");
+    expect(verdict.headline).toContain("could not verify: SURBL");
+    expect(verdict.headline).not.toContain("Listed on SURBL");
+  });
+
   it("prioritizes IPv4 blocklist over FCrDNS and low Sender Score", () => {
     const ipChecks: IpChecksReport = {
       reversedIp: "4.3.2.1",
@@ -260,5 +343,99 @@ describe("Verdict prioritization", () => {
     const verdict = generateIpVerdict("1.2.3.4", ipChecks);
     expect(verdict.severity).toBe("critical");
     expect(verdict.headline).toContain("Sender Score Blocklist");
+  });
+});
+
+describe("SURBL list decoding", () => {
+  it("decodes every documented multi.surbl.org list bit", () => {
+    expect(describeSurblCodes(["127.0.0.254"])).toBe(
+      "127.0.0.254 (SpamCop (SC), Disposable mail (DM), Phishing (PH), Malware (MW), Click tracker (CT), Abuse (ABUSE), Cracked (CR))"
+    );
+  });
+
+  it("decodes single-list codes and leaves non-loopback codes untouched", () => {
+    expect(describeSurblCodes(["127.0.0.8"])).toBe("127.0.0.8 (Phishing (PH))");
+    expect(describeSurblCodes(["127.0.0.16"])).toBe("127.0.0.16 (Malware (MW))");
+    expect(describeSurblCodes(["127.0.0.64"])).toBe("127.0.0.64 (Abuse (ABUSE))");
+    expect(describeSurblCodes(["192.0.2.1"])).toBe("192.0.2.1");
+  });
+});
+
+describe("DNSBL lookup cache", () => {
+  const countingResolver = (result: string[] | Error) => {
+    let calls = 0;
+    const resolver = {
+      resolve4: async () => {
+        calls += 1;
+        if (result instanceof Error) throw result;
+        return result;
+      },
+    } as unknown as Resolver;
+    return { resolver, calls: () => calls };
+  };
+
+  const nxdomain = () =>
+    Object.assign(new Error("query failed"), { code: "ENOTFOUND" });
+
+  beforeEach(() => {
+    clearDnsblCache();
+  });
+
+  it("serves repeated lookups from cache", async () => {
+    const { resolver, calls } = countingResolver(["127.0.0.254"]);
+    await expect(
+      resolve4Cached("cached.multi.surbl.org", resolver)
+    ).resolves.toEqual(["127.0.0.254"]);
+    await expect(
+      resolve4Cached("cached.multi.surbl.org", resolver)
+    ).resolves.toEqual(["127.0.0.254"]);
+    expect(calls()).toBe(1);
+  });
+
+  it("caches NXDOMAIN as not-listed instead of re-querying", async () => {
+    const { resolver, calls } = countingResolver(nxdomain());
+    await expect(
+      resolve4Cached("missing.multi.surbl.org", resolver)
+    ).rejects.toMatchObject({ code: "ENOTFOUND" });
+    await expect(
+      resolve4Cached("missing.multi.surbl.org", resolver)
+    ).rejects.toMatchObject({ code: "ENOTFOUND" });
+    expect(calls()).toBe(1);
+  });
+
+  it("never caches transient failures", async () => {
+    const { resolver, calls } = countingResolver(
+      Object.assign(new Error("server failure"), { code: "ESERVFAIL" })
+    );
+    await expect(
+      resolve4Cached("flaky.multi.surbl.org", resolver)
+    ).rejects.toMatchObject({ code: "ESERVFAIL" });
+    await expect(
+      resolve4Cached("flaky.multi.surbl.org", resolver)
+    ).rejects.toMatchObject({ code: "ESERVFAIL" });
+    expect(calls()).toBe(2);
+  });
+
+  it("re-queries once the ttl has expired", async () => {
+    vi.useFakeTimers();
+    try {
+      const { resolver, calls } = countingResolver(["127.0.0.254"]);
+      await resolve4Cached("expiring.multi.surbl.org", resolver, 60);
+      await resolve4Cached("expiring.multi.surbl.org", resolver, 60);
+      expect(calls()).toBe(1);
+
+      vi.advanceTimersByTime(61 * 1000);
+      await resolve4Cached("expiring.multi.surbl.org", resolver, 60);
+      expect(calls()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("disables caching entirely when the ttl is zero", async () => {
+    const { resolver, calls } = countingResolver(["127.0.0.254"]);
+    await resolve4Cached("uncached.multi.surbl.org", resolver, 0);
+    await resolve4Cached("uncached.multi.surbl.org", resolver, 0);
+    expect(calls()).toBe(2);
   });
 });
